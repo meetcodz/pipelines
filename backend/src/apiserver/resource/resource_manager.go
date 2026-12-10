@@ -1911,6 +1911,12 @@ func (r *ResourceManager) CreateJob(ctx context.Context, job *model.Job) (*model
 	job.UUID = string(swf.UID)
 	job.K8SName = swf.Name
 	job.Conditions = model.StatusState(swf.ConditionSummary()).ToString()
+	job.DesiredGeneration = swf.Generation
+	job.ObservedGeneration = swf.Status.ObservedGeneration
+	if swf.Status.ObservedGeneration > 0 && swf.Status.ObservedGeneration == swf.Generation {
+		obs := swf.Spec.Enabled
+		job.ObservedEnabled = &obs
+	}
 
 	return r.jobStore.CreateJob(job)
 }
@@ -2101,21 +2107,27 @@ func (r *ResourceManager) ChangeJobMode(ctx context.Context, jobId string, enabl
 		}
 	}
 
-	_, err = r.getScheduledWorkflowClient(k8sNamespace).Patch(
+	patchedSwf, err := r.getScheduledWorkflowClient(k8sNamespace).Patch(
 		ctx,
 		job.K8SName,
 		types.MergePatchType,
 		[]byte(fmt.Sprintf(`{"spec":{"enabled":%s}}`, strconv.FormatBool(enable))),
 	)
+	missingClusterResource := false
 	if err != nil {
 		if enable || !util.IsNotFound(err) {
 			return util.NewInternalServerError(err, "Failed to change recurring run's %v mode to enable:%v", jobId, enable)
 		}
 		// A missing ScheduledWorkflow cannot trigger runs, so it is already disabled.
+		missingClusterResource = true
 		glog.Infof("Disabling recurring run '%v', but skipped patching ScheduledWorkflow '%v' in namespace '%v' because it was not found", jobId, job.K8SName, k8sNamespace)
 	}
 
-	err = r.jobStore.ChangeJobMode(jobId, enable)
+	var desiredGeneration int64
+	if patchedSwf != nil {
+		desiredGeneration = patchedSwf.Generation
+	}
+	err = r.jobStore.ChangeJobModeWithState(jobId, enable, desiredGeneration, missingClusterResource)
 	if err != nil {
 		return util.Wrapf(err, "Failed to change recurring run's %v mode to enable:%v", jobId, enable)
 	}

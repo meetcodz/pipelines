@@ -96,6 +96,9 @@ type Job struct {
 	PipelineSpec
 	Conditions         string     `gorm:"column:Conditions; not null;"`
 	PluginsInputString *LargeText `gorm:"column:PluginsInput; default:null;"`
+	DesiredGeneration  int64      `gorm:"column:DesiredGeneration; default:0;"`
+	ObservedGeneration int64      `gorm:"column:ObservedGeneration; default:0;"`
+	ObservedEnabled    *bool      `gorm:"column:ObservedEnabled; default:null;"`
 }
 
 // ToV2 converts to the v2-compatible internal representation of a job.

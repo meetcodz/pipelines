@@ -342,7 +342,7 @@ func TestStoragePropagatesRowsErr(t *testing.T) {
 			"PeriodicScheduleStartTimeInSec", "PeriodicScheduleEndTimeInSec", "IntervalSecond",
 			"PipelineId", "PipelineName", "PipelineSpecManifest", "WorkflowSpecManifest", "Parameters",
 			"Conditions", "RuntimeParameters", "PipelineRoot", "EnableCaching", "ExperimentUUID",
-			"PipelineVersionId", "PluginsInput", "refs",
+			"PipelineVersionId", "PluginsInput", "DesiredGeneration", "ObservedGeneration", "ObservedEnabled", "refs",
 		},
 		[]driver.Value{
 			"job-1", "display", "name", "ns", "sa", "desc",
@@ -351,7 +351,7 @@ func TestStoragePropagatesRowsErr(t *testing.T) {
 			nil, nil, nil,
 			"p-1", "pname", "", "", "[]",
 			"", nil, nil, nil, nil,
-			nil, nil, nil,
+			nil, nil, int64(0), int64(0), nil, nil,
 		},
 		func(rows *sql.Rows) (int, error) {
 			store := NewJobStore(nil, fakeTime, nil, sqliteDialect)

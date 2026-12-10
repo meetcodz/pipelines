@@ -60,6 +60,9 @@ var jobColumns = []string{
 	"ExperimentUUID",
 	"PipelineVersionId",
 	"PluginsInput",
+	"DesiredGeneration",
+	"ObservedGeneration",
+	"ObservedEnabled",
 }
 
 type JobStoreInterface interface {
@@ -74,6 +77,10 @@ type JobStoreInterface interface {
 
 	// Enable or disables a recurring run in the database.
 	ChangeJobMode(id string, enabled bool) error
+
+	// ChangeJobModeWithState updates desired mode along with target Kubernetes
+	// generation tracking, or records immediate reconciliation when missingClusterResource is true.
+	ChangeJobModeWithState(id string, enabled bool, desiredGeneration int64, missingClusterResource bool) error
 
 	// Update a recurring run entry in the database.
 	UpdateJob(swf *util.ScheduledWorkflow) error
@@ -263,10 +270,11 @@ func (s *JobStore) scanRows(r *sql.Rows) ([]*model.Job, error) {
 		var uuid, displayName, name, namespace, pipelineId, pipelineName, conditions, serviceAccount,
 			description, parameters, pipelineSpecManifest, workflowSpecManifest string
 		var cronScheduleStartTimeInSec, cronScheduleEndTimeInSec, createdAtInSec,
-			periodicScheduleStartTimeInSec, periodicScheduleEndTimeInSec, intervalSecond, updatedAtInSec sql.NullInt64
+			periodicScheduleStartTimeInSec, periodicScheduleEndTimeInSec, intervalSecond, updatedAtInSec,
+			desiredGeneration, observedGeneration sql.NullInt64
 		var cron, resourceReferencesInString, runtimeParameters, pipelineRoot sql.NullString
 		var experimentID, pipelineVersionID, pluginsInput sql.NullString
-		var enableCaching sql.NullBool
+		var enableCaching, observedEnabled sql.NullBool
 		var enabled, noCatchup bool
 		var maxConcurrency int64
 		err := r.Scan(
@@ -276,7 +284,8 @@ func (s *JobStore) scanRows(r *sql.Rows) ([]*model.Job, error) {
 			&periodicScheduleStartTimeInSec, &periodicScheduleEndTimeInSec, &intervalSecond,
 			&pipelineId, &pipelineName, &pipelineSpecManifest, &workflowSpecManifest, &parameters,
 			&conditions, &runtimeParameters, &pipelineRoot, &enableCaching, &experimentID,
-			&pipelineVersionID, &pluginsInput, &resourceReferencesInString)
+			&pipelineVersionID, &pluginsInput, &desiredGeneration, &observedGeneration, &observedEnabled,
+			&resourceReferencesInString)
 		if err != nil {
 			return nil, err
 		}
@@ -332,8 +341,11 @@ func (s *JobStore) scanRows(r *sql.Rows) ([]*model.Job, error) {
 				Parameters:           model.LargeText(parameters),
 				RuntimeConfig:        runtimeConfig,
 			},
-			CreatedAtInSec: createdAtInSec.Int64,
-			UpdatedAtInSec: updatedAtInSec.Int64,
+			CreatedAtInSec:     createdAtInSec.Int64,
+			UpdatedAtInSec:     updatedAtInSec.Int64,
+			DesiredGeneration:  desiredGeneration.Int64,
+			ObservedGeneration: observedGeneration.Int64,
+			ObservedEnabled:    NullBoolToPointer(observedEnabled),
 		}
 		if pluginsInput.Valid {
 			lt := model.LargeText(pluginsInput.String)
@@ -428,6 +440,9 @@ func (s *JobStore) CreateJob(j *model.Job) (*model.Job, error) {
 			q("ExperimentUUID"):                 j.ExperimentId,
 			q("PipelineVersionId"):              j.PipelineSpec.PipelineVersionId,
 			q("PluginsInput"):                   largeTextToNullableSQL(j.PluginsInputString),
+			q("DesiredGeneration"):              j.DesiredGeneration,
+			q("ObservedGeneration"):             j.ObservedGeneration,
+			q("ObservedEnabled"):                PointerToNullBool(j.ObservedEnabled),
 		}).ToSql()
 
 	if err != nil {
@@ -463,17 +478,42 @@ func (s *JobStore) CreateJob(j *model.Job) (*model.Job, error) {
 }
 
 func (s *JobStore) ChangeJobMode(id string, enabled bool) error {
+	return s.ChangeJobModeWithState(id, enabled, 0, false)
+}
+
+func (s *JobStore) ChangeJobModeWithState(id string, enabled bool, desiredGeneration int64, missingClusterResource bool) error {
 	// Match by identity even for no-op requests so PostgreSQL waits for an
 	// in-flight report's row lock before applying the requested mode.
 	now := s.time.Now().Unix()
 	q := s.dbDialect.QuoteIdentifier
 	qb := s.dbDialect.QueryBuilder()
+	desiredCol := q("DesiredGeneration")
+	obsCol := q("ObservedGeneration")
+	enabledCol := q("Enabled")
+	setMap := sq.Eq{
+		q("UpdatedAtInSec"): now,
+	}
+	if missingClusterResource {
+		setMap[enabledCol] = enabled
+		setMap[q("ObservedEnabled")] = enabled
+		setMap[obsCol] = sq.Expr(
+			fmt.Sprintf("CASE WHEN %s < %s THEN %s ELSE %s END", obsCol, desiredCol, desiredCol, obsCol),
+		)
+	} else if desiredGeneration > 0 {
+		setMap[enabledCol] = sq.Expr(
+			fmt.Sprintf("CASE WHEN %s <= ? THEN ? ELSE %s END", desiredCol, enabledCol),
+			desiredGeneration, enabled,
+		)
+		setMap[desiredCol] = sq.Expr(
+			fmt.Sprintf("CASE WHEN %s < ? THEN ? ELSE %s END", desiredCol, desiredCol),
+			desiredGeneration, desiredGeneration,
+		)
+	} else {
+		setMap[enabledCol] = enabled
+	}
 	sql, args, err := qb.
 		Update(q("jobs")).
-		SetMap(sq.Eq{
-			q("Enabled"):        enabled,
-			q("UpdatedAtInSec"): now,
-		}).
+		SetMap(setMap).
 		Where(sq.Eq{q("UUID"): id}).
 		ToSql()
 	if err != nil {
@@ -548,24 +588,33 @@ func (s *JobStore) jobUpdateQuery(swf *util.ScheduledWorkflow) (sq.UpdateBuilder
 	}
 	q := s.dbDialect.QuoteIdentifier
 	qb := s.dbDialect.QueryBuilder()
+	setMap := sq.Eq{
+		q("Name"): swf.Name,
+		// Namespace changes for recurring runs is forbidden
+		// q(\"Namespace\"):                   swf.Namespace,
+		q("Enabled"):                        swf.Spec.Enabled,
+		q("Conditions"):                     model.StatusState(swf.ConditionSummary()).ToString(),
+		q("MaxConcurrency"):                 swf.MaxConcurrencyOr0(),
+		q("NoCatchup"):                      swf.NoCatchupOrFalse(),
+		q("UpdatedAtInSec"):                 now,
+		q("CronScheduleStartTimeInSec"):     PointerToNullInt64(swf.CronScheduleStartTimeInSecOrNull()),
+		q("CronScheduleEndTimeInSec"):       PointerToNullInt64(swf.CronScheduleEndTimeInSecOrNull()),
+		q("Schedule"):                       swf.CronOrEmpty(),
+		q("PeriodicScheduleStartTimeInSec"): PointerToNullInt64(swf.PeriodicScheduleStartTimeInSecOrNull()),
+		q("PeriodicScheduleEndTimeInSec"):   PointerToNullInt64(swf.PeriodicScheduleEndTimeInSecOrNull()),
+		q("IntervalSecond"):                 swf.IntervalSecondOr0(),
+	}
+	if swf.Generation > 0 {
+		desiredCol := q("DesiredGeneration")
+		setMap[desiredCol] = sq.Expr(
+			fmt.Sprintf("CASE WHEN %s < ? THEN ? ELSE %s END", desiredCol, desiredCol),
+			swf.Generation, swf.Generation,
+		)
+	}
+	addObservedGenerationFields(setMap, q, swf)
 	updateSQL := qb.
 		Update(q("jobs")).
-		SetMap(sq.Eq{
-			q("Name"): swf.Name,
-			// Namespace changes for recurring runs is forbidden
-			// q(\"Namespace\"):                   swf.Namespace,
-			q("Enabled"):                        swf.Spec.Enabled,
-			q("Conditions"):                     model.StatusState(swf.ConditionSummary()).ToString(),
-			q("MaxConcurrency"):                 swf.MaxConcurrencyOr0(),
-			q("NoCatchup"):                      swf.NoCatchupOrFalse(),
-			q("UpdatedAtInSec"):                 now,
-			q("CronScheduleStartTimeInSec"):     PointerToNullInt64(swf.CronScheduleStartTimeInSecOrNull()),
-			q("CronScheduleEndTimeInSec"):       PointerToNullInt64(swf.CronScheduleEndTimeInSecOrNull()),
-			q("Schedule"):                       swf.CronOrEmpty(),
-			q("PeriodicScheduleStartTimeInSec"): PointerToNullInt64(swf.PeriodicScheduleStartTimeInSecOrNull()),
-			q("PeriodicScheduleEndTimeInSec"):   PointerToNullInt64(swf.PeriodicScheduleEndTimeInSecOrNull()),
-			q("IntervalSecond"):                 swf.IntervalSecondOr0(),
-		})
+		SetMap(setMap)
 	if len(parameters) > 0 {
 		if swf.GetVersion() == util.SWFv1 {
 			updateSQL = updateSQL.SetMap(sq.Eq{q("Parameters"): parameters})
@@ -578,14 +627,37 @@ func (s *JobStore) jobUpdateQuery(swf *util.ScheduledWorkflow) (sq.UpdateBuilder
 	return updateSQL, nil
 }
 
+// addObservedGenerationFields records controller-observed state only when the
+// reported ScheduledWorkflow carries an ObservedGeneration matching its Generation,
+// and never lets stale out-of-order reports regress a higher ObservedGeneration.
+func addObservedGenerationFields(setMap sq.Eq, q func(string) string, swf *util.ScheduledWorkflow) {
+	obsGen := swf.Status.ObservedGeneration
+	if obsGen <= 0 || obsGen != swf.Generation {
+		return
+	}
+	obsCol := q("ObservedGeneration")
+	obsEnabledCol := q("ObservedEnabled")
+	setMap[obsCol] = sq.Expr(
+		fmt.Sprintf("CASE WHEN %s < ? THEN ? ELSE %s END", obsCol, obsCol),
+		obsGen, obsGen,
+	)
+	setMap[obsEnabledCol] = sq.Expr(
+		fmt.Sprintf("CASE WHEN %s < ? OR (%s = ? AND %s IS NULL) THEN ? ELSE %s END",
+			obsCol, obsCol, obsEnabledCol, obsEnabledCol),
+		obsGen, obsGen, swf.Spec.Enabled,
+	)
+}
+
 // UpdateJobStatus keeps the API-created job specification authoritative when
 // reporting a ScheduledWorkflow that namespace users may be able to modify.
 func (s *JobStore) UpdateJobStatus(swf *util.ScheduledWorkflow) error {
 	q := s.dbDialect.QuoteIdentifier
-	updateSQL := s.dbDialect.QueryBuilder().Update(q("jobs")).SetMap(sq.Eq{
+	setMap := sq.Eq{
 		q("Conditions"):     model.StatusState(swf.ConditionSummary()).ToString(),
 		q("UpdatedAtInSec"): s.time.Now().Unix(),
-	})
+	}
+	addObservedGenerationFields(setMap, q, swf)
+	updateSQL := s.dbDialect.QueryBuilder().Update(q("jobs")).SetMap(setMap)
 	return s.updateJob(swf, updateSQL)
 }
 
